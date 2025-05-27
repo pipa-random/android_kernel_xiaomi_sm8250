@@ -36,18 +36,9 @@
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
 
-#if IS_ENABLED(CONFIG_DRM)
-#if IS_ENABLED(CONFIG_DRM_PANEL)
 #include <drm/drm_panel.h>
-#include "mi_disp_notifier.h"
-#else
-#include <linux/msm_drm_notify.h>
-#endif //CONFIG_DRM_PANEL
+#include <linux/soc/qcom/panel_event_notifier.h>
 
-#elif IS_ENABLED(CONFIG_FB)
-#include <linux/notifier.h>
-#include <linux/fb.h>
-#endif //CONFIG_DRM
 #include "focaltech_core.h"
 
 #include "../xiaomi/xiaomi_touch.h"
@@ -71,11 +62,18 @@
 *****************************************************************************/
 struct fts_ts_data *fts_data;
 
+static struct drm_panel *active_panel;
+
 /*****************************************************************************
 * Static function prototypes
 *****************************************************************************/
 static int fts_ts_suspend(struct device *dev);
 static int fts_ts_resume(struct device *dev);
+
+static void fts_drm_panel_notifier_callback(enum panel_event_notifier_tag tag,
+				struct panel_event_notification *notification,
+				void *client_data);
+
 /* N17 code for HQ-322975 by xionglei6 at 2023/8/30 start */
 bool fts_gestures_status = false;
 /* N17 code for HQ-322975 by xionglei6 at 2023/8/30 end */
@@ -103,6 +101,110 @@ int fts_check_cid(struct fts_ts_data *ts_data, u8 id_h)
 	}
 
 	return -ENODATA;
+}
+
+/**
+ * pointer active_panel initlized function, used to checkout panel(config)from devices
+ * tree ,later will be passed to drm_notifyXXX function.
+ * @param device node contains the panel
+ * @return pointer to that panel if panel truely  exists, otherwise negative number
+ */
+
+static int fts_ts_check_panel(struct device_node *np)
+{
+	int i;
+	int count;
+	struct device_node *node;
+	struct drm_panel *panel;
+
+	count = of_count_phandle_with_args(np, "panel", NULL);
+	if (count <= 0)
+		return -ENODEV;
+
+	for (i = 0; i < count; i++) {
+		node = of_parse_phandle(np, "panel", i);
+		panel = of_drm_find_panel(node);
+		of_node_put(node);
+		if (!IS_ERR(panel)) {
+			active_panel = panel;
+			return 0;
+		} else {
+			active_panel = NULL;
+		}
+	}
+
+	return PTR_ERR(panel);
+}
+
+static void fts_drm_panel_notifier_callback(enum panel_event_notifier_tag notifier_tag,
+				struct panel_event_notification *notification,
+				void *client_data)
+{
+	struct fts_ts_data *data = client_data;
+
+	if (!notification) {
+		FTS_ERROR("Invalid notification");
+		return;
+	}
+
+	FTS_INFO("Notification type:%d, early_trigger:%d", notification->notif_type, notification->notif_data.early_trigger);
+
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+        FTS_INFO("FB_BLANK_UNBLANK");
+        flush_workqueue(fts_data->ts_workqueue);
+        queue_work(fts_data->ts_workqueue, &fts_data->resume_work);
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		if (notification->notif_data.early_trigger == 0) {
+			FTS_INFO("FB_BLANK %s", notification->notif_type == DRM_PANEL_EVENT_BLANK_LP ? "POWER DOWN" : "LP");
+            cancel_work_sync(&fts_data->resume_work);
+            fts_ts_suspend(data->dev);
+		}
+		break;
+	case DRM_PANEL_EVENT_FPS_CHANGE:
+		FTS_INFO("shashank:Received fps change old fps:%d new fps:%d", notification->notif_data.old_fps, notification->notif_data.new_fps);
+        break;
+	default:
+		FTS_INFO("notification serviced :%d", notification->notif_type);
+		break;
+	}
+}
+
+static void fts_register_panel_notifier_work(struct work_struct *work)
+{
+	struct fts_ts_data *data = container_of(
+		work, struct fts_ts_data, panel_notifier_register_work.work);
+	struct device_node *dp = data->client->dev.of_node;
+	int error;
+	static int check_count = 0;
+
+	FTS_ERROR("Start register panel notifier");
+
+	error = fts_ts_check_panel(dp);
+
+	if (!dp || !active_panel) {
+		FTS_ERROR("Failed to register panel notifier, try again");
+		if (check_count++ < 5)
+			schedule_delayed_work(
+				&fts_data->panel_notifier_register_work,
+				msecs_to_jiffies(5000));
+		else {
+			FTS_ERROR("Failed to register panel notifier, not try");
+		}
+		return;
+	}
+
+	if (active_panel) {
+		fts_data->notifier_cookie = panel_event_notifier_register(
+			PANEL_EVENT_NOTIFICATION_PRIMARY,
+			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, active_panel,
+			&fts_drm_panel_notifier_callback, (void *)fts_data);
+		if (!fts_data->notifier_cookie) {
+			FTS_ERROR("Failed to register for panel events");
+		}
+	}
 }
 
 /*****************************************************************************
@@ -2107,60 +2209,28 @@ static void fts_resume_work(struct work_struct *work)
 	fts_ts_resume(ts_data->dev);
 }
 
-/* N17 code for HQ-301859 by liunianliang at 2023/06/30 start */
-static int fb_notifier_callback(struct notifier_block *nb, unsigned long val,
-				void *data)
-{
-#if IS_ENABLED(CONFIG_DRM)
-	struct fts_ts_data *ts_data =
-		container_of(nb, struct fts_ts_data, fb_notif);
-	struct mi_disp_notifier *evdata = data;
-	unsigned int blank;
-
-	FTS_FUNC_ENTER();
-
-	if (!(val == MI_DISP_DPMS_EARLY_EVENT || val == MI_DISP_DPMS_EVENT)) {
-		FTS_ERROR("event(%lu) do not need process", val);
-		return 0;
-	}
-
-	if (evdata && evdata->data && ts_data) {
-		blank = *(int *)(evdata->data);
-		FTS_ERROR("val:%lu,blank:%u", val, blank);
-
-		if (val == MI_DISP_DPMS_EVENT &&
-		    (blank == MI_DISP_DPMS_POWERDOWN ||
-		     blank == MI_DISP_DPMS_LP1 || blank == MI_DISP_DPMS_LP2)) {
-			FTS_ERROR("FB_BLANK_POWERDOWN");
-
-			cancel_work_sync(&fts_data->resume_work);
-			fts_ts_suspend(ts_data->dev);
-		} else if (val == MI_DISP_DPMS_EVENT &&
-			   blank == MI_DISP_DPMS_ON) {
-			FTS_ERROR("FB_BLANK_UNBLANK");
-
-			flush_workqueue(fts_data->ts_workqueue);
-			queue_work(fts_data->ts_workqueue,
-				   &fts_data->resume_work);
-		}
-	}
-
-	FTS_FUNC_EXIT();
-#endif
-	return 0;
-}
-
 static int fts_notifier_callback_init(struct fts_ts_data *ts_data)
 {
 	int ret = 0;
 	FTS_FUNC_ENTER();
 
-	ts_data->fb_notif.notifier_call = fb_notifier_callback;
+	INIT_DELAYED_WORK(&ts_data->panel_notifier_register_work,
+			  fts_register_panel_notifier_work);
 
-#if IS_ENABLED(CONFIG_DRM)
-	mi_disp_register_client(&ts_data->fb_notif);
-#endif
-
+	ret = fts_ts_check_panel(ts_data->spi->dev.of_node);
+	if (!active_panel) {
+		FTS_ERROR("Can't find panel");
+		schedule_delayed_work(&ts_data->panel_notifier_register_work,
+				      msecs_to_jiffies(5000));
+	} else {
+		ts_data->notifier_cookie = panel_event_notifier_register(
+			PANEL_EVENT_NOTIFICATION_PRIMARY,
+			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, active_panel,
+			&fts_drm_panel_notifier_callback, (void *)ts_data);
+		if (!ts_data->notifier_cookie) {
+			FTS_ERROR("Failed to register for panel events");
+		}
+	}
 	FTS_FUNC_EXIT();
 	return ret;
 }
@@ -2202,11 +2272,8 @@ static void fts_init_xiaomi_touchfeature(struct fts_ts_data *ts_data)
 static int fts_notifier_callback_exit(struct fts_ts_data *ts_data)
 {
 	FTS_FUNC_ENTER();
-
-#if IS_ENABLED(CONFIG_MI_DISP_NOTIFIER)
-	mi_disp_unregister_client(&ts_data->fb_notif);
-#endif
-
+	if (active_panel && ts_data->notifier_cookie)
+		panel_event_notifier_unregister(ts_data->notifier_cookie);
 	FTS_FUNC_EXIT();
 	return 0;
 }
