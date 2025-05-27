@@ -118,21 +118,34 @@ static int fts_ts_check_panel(struct device_node *np)
 	struct drm_panel *panel;
 
 	count = of_count_phandle_with_args(np, "panel", NULL);
-	if (count <= 0)
+	if (count <= 0) {
+		FTS_ERROR("FUCK No panel phandle entries found.");
 		return -ENODEV;
+	}
+
+	FTS_ERROR("FUCK Found %d panel entries. Checking each...", count);
 
 	for (i = 0; i < count; i++) {
 		node = of_parse_phandle(np, "panel", i);
+		if (!node) {
+			FTS_ERROR("FUCK Failed to parse panel phandle at index %d", i);
+			continue;
+		}
+
 		panel = of_drm_find_panel(node);
 		of_node_put(node);
+
 		if (!IS_ERR(panel)) {
 			active_panel = panel;
+            FTS_ERROR("FUCK Valid panel found at index %d", i);
 			return 0;
 		} else {
 			active_panel = NULL;
+			FTS_ERROR("FUCK Invalid panel at index %d: %ld", i, PTR_ERR(panel));
 		}
 	}
 
+	FTS_ERROR("FUCK No valid panel found among %d entries", count);
 	return PTR_ERR(panel);
 }
 
@@ -2218,22 +2231,37 @@ static int fts_notifier_callback_init(struct fts_ts_data *ts_data)
 			  fts_register_panel_notifier_work);
 
 	ret = fts_ts_check_panel(ts_data->spi->dev.of_node);
-	if (!active_panel) {
-		FTS_ERROR("Can't find panel");
-		schedule_delayed_work(&ts_data->panel_notifier_register_work,
-				      msecs_to_jiffies(5000));
-	} else {
-		ts_data->notifier_cookie = panel_event_notifier_register(
-			PANEL_EVENT_NOTIFICATION_PRIMARY,
-			PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, active_panel,
-			&fts_drm_panel_notifier_callback, (void *)ts_data);
-		if (!ts_data->notifier_cookie) {
-			FTS_ERROR("Failed to register for panel events");
-		}
+	if (ret) {
+		FTS_ERROR("FUCK fts_ts_check_panel failed: %d", ret);
+		if (ret == -EPROBE_DEFER)
+			FTS_ERROR("FUCK Panel driver not ready, defer probe.");
+		else if (ret == -ENODEV)
+			FTS_ERROR("FUCK No panel phandle found in device tree.");
+		else
+			FTS_ERROR("FUCK Unknown error while checking panel.");
+		return ret;
 	}
+
+	if (!active_panel) {
+		FTS_ERROR("FUCK Active panel is NULL after check");
+		return -ENODEV;
+	}
+
+	ts_data->notifier_cookie = panel_event_notifier_register(
+		PANEL_EVENT_NOTIFICATION_PRIMARY,
+		PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH, active_panel,
+		&fts_drm_panel_notifier_callback, (void *)ts_data);
+
+	if (!ts_data->notifier_cookie) {
+		FTS_ERROR("FUCK Failed to register for panel events");
+	} else {
+		FTS_INFO("FUCK Panel notifier registered successfully.");
+	}
+
 	FTS_FUNC_EXIT();
 	return ret;
 }
+
 /* N17 code for HQ-301859 by liunianliang at 2023/06/30 end */
 
 /* This is strange, but it's ok */
@@ -2272,7 +2300,7 @@ static void fts_init_xiaomi_touchfeature(struct fts_ts_data *ts_data)
 static int fts_notifier_callback_exit(struct fts_ts_data *ts_data)
 {
 	FTS_FUNC_ENTER();
-	if (active_panel && ts_data->notifier_cookie)
+    if (active_panel && ts_data->notifier_cookie)
 		panel_event_notifier_unregister(ts_data->notifier_cookie);
 	FTS_FUNC_EXIT();
 	return 0;
@@ -2409,7 +2437,7 @@ int fts_ts_probe_entry(struct fts_ts_data *ts_data)
 
 	ret = fts_notifier_callback_init(ts_data);
 	if (ret) {
-		FTS_ERROR("init notifier callback fail");
+		FTS_ERROR("FUCK init notifier callback fail");
 	}
 
 	/* N17 code for HQ-291087 by liunianliang at 2023/5/29 start */
