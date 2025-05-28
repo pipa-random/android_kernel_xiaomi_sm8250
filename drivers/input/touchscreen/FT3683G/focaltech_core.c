@@ -1529,6 +1529,12 @@ static int fts_power_source_ctrl(struct fts_ts_data *ts_data, int enable)
 					  ret);
 			}
 
+			ret = regulator_enable(ts_data->avdd);
+			if (ret) {
+				FTS_ERROR("enable avdd regulator failed,ret=%d",
+					  ret);
+			}
+
 			//msleep(1);
 			FTS_ERROR("ts_data->pdata->iovdd_gpio=%d",
 				  ts_data->pdata->iovdd_gpio);
