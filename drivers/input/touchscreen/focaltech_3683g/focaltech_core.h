@@ -180,6 +180,12 @@ struct fts_ts_platform_data {
 	u32 y_min;
 	u32 max_touch_number;
 	u32 super_resolution_factors;
+	bool support_fod;
+	int fod_status;
+	u32 fod_lx;
+	u32 fod_ly;
+	u32 fod_x_size;
+	u32 fod_y_size;
 };
 
 struct ts_event {
